@@ -1,0 +1,16 @@
+# raw data (external / large)
+data/raw/
+
+# RStudio / local
+.Rproj.user/
+.Rhistory
+.RData
+
+# direnv
+.envrc
+
+# macOS
+.DS_Store
+
+# old migration leftovers
+data_ext_link*

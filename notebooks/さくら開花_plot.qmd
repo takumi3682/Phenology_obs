@@ -1,0 +1,144 @@
+# 1. 必要なライブラリ
+library(tidyverse)
+library(lubridate)
+library(scales)
+library(here)
+library(showtext)
+showtext_auto()
+
+# --- 設定 ---
+DATA_DIR   <- here("data", "processed")
+OUTPUT_DIR <- here("outputs")
+if (!dir.exists(OUTPUT_DIR)) dir.create(OUTPUT_DIR, recursive = TRUE)
+
+fn1 <- "004さくら開花.csv" # ファイル名を合わせる
+fn2 <- "005さくら満開.csv" # 満開のファイル名も適宜修正
+
+# 2. 日付変換関数
+datetime_value <- function(x) {
+  year_val <- 2000
+  if (!is.na(x) && x > 0) {
+    mon <- x %/% 100
+    day <- x %% 100
+    return(make_date(year = year_val, month = mon, day = day))
+  } else {
+    return(as.Date(NA))
+  }
+}
+
+# 3. データ読み込み関数
+read_data <- function(fn) {
+  # 除外したい列のキーワード
+  cs <- c('rm', '番号', '平年値', '最早値', '最晩値', '最早年', '最晩年')
+  
+  file_path <- file.path(DATA_DIR, fn)
+  
+  # 読み込み：name_repair="unique" で重複を許可しつつユニークな名前にする
+  # エンコーディングは、こちらで確認したところ UTF-8 のようでしたが、
+  # もし文字化けする場合は locale = locale(encoding = "CP932") に戻してください。
+  df <- read_csv(file_path, 
+                 skip = 1, 
+                 show_col_types = FALSE,
+                 name_repair = "unique",
+                 locale = locale(encoding = "CP932"))
+  
+  # 前回のミス修正：1列目が「番号」、2列目が「地点名」なので、1列目は削除する
+  # そして cs に含まれるキーワード（rmなど）で始まる列をすべて除外
+  df_filtered <- df %>%
+    select(-1) %>% # 1列目（番号）を削除
+    select(!starts_with(cs)) # rm...4, rm...6 などもまとめて消える
+  
+  # 地点名の空白削除（2列目だったのが1番目に来ているはず）
+  df_filtered <- df_filtered %>% 
+    mutate(地点名 = str_trim(地点名))
+  
+  # 年の列（数値に変換できる列）のみ抽出し、2023年までにする
+  all_names <- names(df_filtered)
+  years_available <- all_names[grepl("^[0-9]+$", all_names)]
+  target_years <- years_available[as.numeric(years_available) <= 2023]
+  
+  df_filtered <- df_filtered %>% 
+    select(地点名, all_of(target_years))
+  
+  # データの整形（日付変換して行列入れ替え）
+  df_long <- df_filtered %>%
+    pivot_longer(cols = -地点名, names_to = "year", values_to = "val") %>%
+    mutate(date_val = map_vec(val, datetime_value)) %>%
+    select(-val) %>%
+    pivot_wider(names_from = 地点名, values_from = date_val) %>%
+    mutate(year = as.numeric(year)) # 年を数値に
+  
+  return(df_long)
+}
+
+# --- 4. 実行と可視化 ---
+# データの読み込み
+df1 <- read_data(fn1)
+df2 <- read_data(fn2)
+
+# 列名の変更と結合
+df1_renamed <- df1 %>% rename_with(~paste0(., "_s"), -year)
+df2_renamed <- df2 %>% rename_with(~paste0(., "_f"), -year)
+df_merged <- left_join(df1_renamed, df2_renamed, by = "year")
+
+# 差分の計算
+places <- setdiff(names(df1), "year")
+for (p in places) {
+  df_merged[[paste0(p, "_d")]] <- as.numeric(difftime(df_merged[[paste0(p, "_f")]], df_merged[[paste0(p, "_s")]], units = "days"))
+}
+
+# グラフ1: 桜の開花日
+target_places <- c('札幌', '青森', '仙台', '東京', '鹿児島')
+
+# 白黒印刷を考慮し、ベースを theme_bw (白背景・黒枠) に変更し、日本語フォントを設定
+common_theme <- theme_bw(base_family = "Hiragino Sans") + 
+                theme(axis.text.x = element_text(angle = 45, hjust = 1),
+                      panel.grid.major = element_line(color = "grey90"), # グリッドを薄く
+                      panel.grid.minor = element_blank(), # 補助グリッドを消す
+                      legend.position = "bottom", # 凡例を下にしてグラフを広く使う
+                      legend.title = element_text(face = "bold")) # 凡例タイトルを太字に
+    
+# --- グラフ1: 桜の開花日（折れ線）もテーマを適用 ---                  
+df_plot1 <- df_merged %>%
+  select(year, all_of(paste0(target_places, "_s"))) %>%
+  pivot_longer(cols = -year, names_to = "place", values_to = "date") %>%
+  mutate(place = str_replace(place, "_s", ""))
+
+p1 <- ggplot(df_plot1, aes(x = year, y = date, color = place)) +
+  geom_line(linewidth = 1) +
+  scale_y_date(date_labels = "%m/%d") +
+  scale_x_continuous(breaks = seq(min(df_plot1$year), max(df_plot1$year), by = 5)) +
+  labs(title = "桜の開花日", x = "年", y = "開花日", color = "地点") +
+  theme_minimal(base_family = "Hiragino Sans") + 
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+print(p1) # Plotsに表示
+ggsave(file.path(OUTPUT_DIR, "桜開花.png"), p1, width = 8, height = 6)
+
+# グラフ2: 散布図
+df_plot2 <- df_merged %>%
+  select(year, all_of(paste0(target_places, "_s")), all_of(paste0(target_places, "_d"))) %>%
+  pivot_longer(cols = -year, names_to = c("place", ".value"), names_pattern = "(.*)_(s|d)")
+
+p2 <- ggplot(df_plot2, aes(x = s, y = d, color = place, shape = place)) + # shape = place を追加
+  geom_point(size = 3.5, alpha = 0.8) + # サイズを少し大きく、透過度を少し下げる
+  scale_x_date(date_labels = "%m/%d") +
+  scale_y_continuous(limits = c(0, 20), breaks = seq(0, 20, 2)) +
+  
+  # --- 白黒印刷用の設定 ---
+  # a. 色をグレイスケールにする（白黒印刷で自然な階調になる）
+#  scale_color_grey(start = 0.1, end = 0.7) + 
+  
+  # b. 形を明示的に指定する（デフォルトよりも判別しやすい組み合わせ）
+  # 16:丸(塗りつぶし), 17:三角(塗りつぶし), 15:四角(塗りつぶし), 18:ひし形(塗りつぶし), 8:スター
+  scale_shape_manual(values = c(16, 17, 15, 18, 8)) + 
+  # ------------------------
+  
+  labs(title = "桜の開花日から満開日", x = "開花日", y = "開花から満開までの日数", 
+       color = "地点", shape = "地点") + # 凡例タイトルを統一
+  common_theme
+  
+print(p2) # Plotsに表示
+ggsave(file.path(OUTPUT_DIR, "桜開花から満開.png"), p2, width = 8, height = 6)
+
+
