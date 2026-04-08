@@ -1,0 +1,106 @@
+---
+title: "生物季節観測データをTidy形式に変換"
+authour: "IWABUCHI, Takumi"
+format:
+  html:
+    toc: true              # 目次を表示
+    code-fold: false       # コードを最初から表示（チェック用なので）
+    self-contained: true   # 画像やスタイルを1つのHTMLにまとめる
+---
+## 設定
+
+```{r}
+#| label: setup
+#| message: false
+
+# --- 0. パッケージの読み込みとフォント設定 ---
+library(tidyverse)
+library(lubridate)
+library(scales)
+library(here)
+
+# --- 1. 設定：現象タイプの切り替え ---
+fn = "004さくら開花"
+
+# 分析したい現象に合わせて、以下のいずれか一つを有効にしてください
+ target_type <- "spring"        # うめ、さくら（12月なら前年扱い）
+#target_type <- "summer_autumn"   # あじさい、すすき（補正なし・年内完結）
+# target_type <- "winter"        # かえで、初雪（1〜5月なら翌年扱い）
+
+# --- 2. データの読み込みと列名の整理 ---
+# --- ディレクトリ設定 ---
+DATA_DIR <- here("data") 
+OUTPUT_DIR <- here("outputs") 
+if (!dir.exists(OUTPUT_DIR)) dir.create(OUTPUT_DIR, recursive = TRUE)
+print(paste0(fn,".csv"))
+```
+
+## ファイル読込と処理
+
+```{r}
+#| I/O
+
+# CSVの2行目を列名として読み込み（1行目スキップ）
+raw_data <- read_csv(here(DATA_DIR, "raw",paste0(fn,".csv")), skip = 1, 
+  col_types = cols(.default = "c"),  locale = locale(encoding = "CP932"))
+
+# 列名の動的リネーム（3列目以降の「年」を基準に date/rm ペアを作成）
+colnames(raw_data)[1:2] <- c("番号", "地点名")
+n_cols <- ncol(raw_data)
+# 数字のみの列名（年）を抽出
+years_cols <- colnames(raw_data)[seq(3, n_cols, by = 2)]
+years_cols <- years_cols[grepl("^[0-9]+$", years_cols)]
+
+# 必要な列（年ごとのdateとrm）の名前を生成
+new_names <- c("番号", "地点名")
+for(y in years_cols) {
+  new_names <- c(new_names, paste0(y, "_date"), paste0(y, "_rm"))
+}
+# 不要な右端の統計列（平年値など）を除外して列名を適用
+raw_data <- raw_data[, 1:length(new_names)]
+colnames(raw_data) <- new_names
+```
+
+## 縦持ちデータに変換
+csvを　tidy_　として processed フォルダに保存
+
+```{r}
+#| label: tidy
+
+# --- 3. 縦持ち変換（Tidy化）と年界補正アルゴリズム ---
+tidy_phenology <- raw_data %>%
+  pivot_longer(
+    cols = contains("_"),
+    names_to = c("year", ".value"),
+    names_sep = "_"
+  ) %>%
+  mutate(
+    year = as.numeric(year),
+    date_int = as.numeric(date)
+  ) %>%
+  filter(!is.na(date_int)) %>% # 欠測値の除外
+  mutate(
+    month = date_int %/% 100,
+    day   = date_int %% 100,
+    
+    # --- 境界月判定による「真の年」の確定 ---
+    actual_year = case_when(
+      target_type == "spring" & month >= 11 ~ year - 1, # 前年11,12月の狂い咲き
+      target_type == "winter" & month <= 5  ~ year + 1, # 翌年1〜5月へのずれ込み
+      TRUE ~ year                                       # それ以外（夏秋型含む）
+    ),
+    
+    # 修正後の日付オブジェクト
+    date_fixed = make_date(actual_year, month, day),
+    
+    # 連続通算日の計算（掲載年1月1日を0とする）
+    ref_date = make_date(year, 1, 1),
+    doy_continuous = as.numeric(date_fixed - ref_date)
+  ) %>%
+  select(地点名, year, date_fixed, doy_continuous, rm)
+
+# 最後にCSVとして保存
+write_excel_csv(tidy_phenology, here(DATA_DIR, "processed", paste0("tidy_", fn, ".csv")))
+```
+
+------------------------------------------------------------------------
